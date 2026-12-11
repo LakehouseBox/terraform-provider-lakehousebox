@@ -51,3 +51,24 @@ resource "lakehousebox_org_agent_settings" "agents" {
   default_model = "deepseek-v4-flash"
   instructions  = "Amounts are in euros, without VAT."
 }
+
+# a hosted agent, whole: what it reads and writes, what starts it, its memory and limits
+resource "lakehousebox_agent" "watcher" {
+  name           = "tofu_qa_watcher"
+  prompt         = "Count the rows of raw.const and say the number in one line."
+  read           = [lakehousebox_catalog.lab.name]
+  on_commit      = ["${lakehousebox_catalog.lab.name}.${lakehousebox_sql_sink.const.table}"]
+  memory_topics  = ["counts"]
+  notify_owner   = false
+  artifacts      = false
+  max_tool_calls = 10
+  template       = "watch"
+}
+
+# the catalog's metric definitions, read by its agents and changed only by people
+resource "lakehousebox_context_file" "metrics" {
+  catalog = lakehousebox_catalog.lab.name
+  path    = "metrics.yaml"
+  text    = "metrics:\n  - name: rows\n    table: ${lakehousebox_catalog.lab.name}.raw.const\n    expression: count(*)\n"
+  message = "Metric definitions from the example"
+}

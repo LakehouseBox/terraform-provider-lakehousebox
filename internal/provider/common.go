@@ -1,12 +1,15 @@
 package provider
 
 import (
+	"context"
 	"fmt"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 )
 
 func configure(req resource.ConfigureRequest, resp *resource.ConfigureResponse) *Client {
@@ -48,4 +51,52 @@ func dur(n int64) string {
 		}
 	}
 	return strconv.FormatInt(n, 10) + "s"
+}
+
+// sameMeaning: a plan modifier that keeps the state's spelling of a string while it means the same as the
+// configuration's (an imported prompt without the file's trailing newline, extractors stored in their long form), so a
+// refresh or an import plans no change and no replacement. Put it before RequiresReplace.
+type sameMeaning struct {
+	same func(cfg, state string) bool
+	what string
+}
+
+func (s sameMeaning) Description(context.Context) string         { return s.what }
+func (s sameMeaning) MarkdownDescription(context.Context) string { return s.what }
+func (s sameMeaning) PlanModifyString(_ context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if s.same(req.PlanValue.ValueString(), req.StateValue.ValueString()) {
+		resp.PlanValue = req.StateValue
+	}
+}
+
+var sameTrimmed = sameMeaning{same: func(a, b string) bool { return strings.TrimSpace(a) == strings.TrimSpace(b) },
+	what: "the state's text while it differs only in leading or trailing white space"}
+
+var uuidRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+// orgID: an organisation's id from its id or its handle, for the routes that take the id alone in a body (POST
+// /v1/agents). An id passes through; a handle is looked up among the key's organisations (GET /v1/orgs).
+func (c *Client) orgID(ctx context.Context, ref string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if uuidRe.MatchString(ref) {
+		return ref, nil
+	}
+	var out struct {
+		Organizations []struct {
+			OrgID  string `json:"org_id"`
+			Handle string `json:"handle"`
+		} `json:"organizations"`
+	}
+	if err := c.Do(ctx, "GET", "/v1/orgs", nil, nil, &out); err != nil {
+		return "", err
+	}
+	for _, o := range out.Organizations {
+		if o.OrgID != "" && (strings.EqualFold(o.Handle, ref) || strings.EqualFold(o.OrgID, ref)) {
+			return o.OrgID, nil
+		}
+	}
+	return "", fmt.Errorf("this key is in no organisation with the handle %q (lhbox org list shows them)", ref)
 }
